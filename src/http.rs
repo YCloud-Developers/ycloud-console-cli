@@ -249,6 +249,19 @@ impl DashboardClient {
         .await
     }
 
+    pub async fn campaign_analytics_summary(
+        &self,
+        access_token: &str,
+        request: &crate::campaign::CampaignAnalyticsSummaryRequest,
+    ) -> Result<ApiEnvelope<crate::campaign::CampaignAnalyticsSummary>> {
+        self.post_json_safe(
+            "/api/cli/v1/campaigns/analytics-summary",
+            Some(access_token),
+            request,
+        )
+        .await
+    }
+
     pub async fn integrations_status(
         &self,
         access_token: &str,

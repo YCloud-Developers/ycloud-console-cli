@@ -18,6 +18,8 @@
 - `ycloud contacts stats` counts newly created contacts for an RFC 3339 time range and can filter or group by Contact Source without paging through contact details.
 - `ycloud campaign list`, `messages`, and `analytics` query up to 100 tenant-scoped Campaigns; message rows are metadata-only and use an opaque keyset cursor.
 - `ycloud campaign export` streams up to 1,000,000 metadata-only message rows as independently verified JSONL parts plus a manifest.
+- `ycloud campaign analytics` also returns each Campaign's lifetime Cost, Goal and Metrics in `campaignLifetimeMetrics[].lifetimeSummary` when the server provides it.
+- `ycloud campaign analytics-summary` exports lifetime Cost, Goal and Metrics for one Campaign (`--campaign-id`) or for all Campaigns created in a time range of up to 90 natural days (`--start-time`/`--end-time` in epoch milliseconds, optional `--timezone`). Batch mode follows the server cursor and prints one merged result as JSON (default) or RFC 4180 CSV with one `metric:<key>` column per Goal metric. `--output` writes a new file and never overwrites an existing one. A failed page writes nothing; any `FAILED` record makes the command exit non-zero after printing the result, while `UNAVAILABLE` records (for example, Campaigns that are not completed) do not.
 - `ycloud whatsapp waba-assignment list` uses the platform-owned WABA report to retrieve the complete phone inventory, direct and team-expanded human assignments, and normalized routing rules. It never treats a partial backend failure as an unassigned phone.
 - `ycloud analytics overview`, `trend`, and `templates` use the stable WhatsApp analytics contract. The CLI sends RFC 3339 time values and an IANA timezone such as `Asia/Shanghai`.
 - Business commands use only the stable `/api/cli/v1/**` contract and never fall back to `/api/cli/read/**`. Old Web business routes return HTTP410 with upgrade guidance.
@@ -142,6 +144,8 @@ ycloud campaign list --waba-id WABA_ID --page-size 20
 ycloud campaign messages --campaign-id CAMPAIGN_1,CAMPAIGN_2 --start-time 1782921600000 --end-time 1783526400000 --timezone Asia/Shanghai
 ycloud campaign analytics --campaign-id CAMPAIGN_1 --campaign-id CAMPAIGN_2 --start-time 1782921600000 --end-time 1783526400000 --dimension campaign,date
 ycloud campaign export --campaign-id CAMPAIGN_1,CAMPAIGN_2 --start-time 1782921600000 --end-time 1783526400000 --output-dir ./export
+ycloud campaign analytics-summary --campaign-id CAMPAIGN_1
+ycloud campaign analytics-summary --start-time 1782921600000 --end-time 1783526400000 --timezone Asia/Shanghai --format csv --output ./campaign-summary.csv
 ycloud whatsapp waba-assignment list --waba-id WABA_ID
 ycloud whatsapp waba-assignment list --json
 ycloud exports query TASK_ID

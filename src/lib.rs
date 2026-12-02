@@ -207,6 +207,9 @@ async fn execute_once(
                 CampaignCommand::Analytics(args) => {
                     campaign::analytics(&client, config_path, args.clone()).await
                 }
+                CampaignCommand::AnalyticsSummary(args) => {
+                    campaign::analytics_summary(&client, config_path, args.clone()).await
+                }
                 CampaignCommand::Export(args) => {
                     campaign::export_messages(&client, config_path, args.clone()).await
                 }

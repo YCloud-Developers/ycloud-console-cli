@@ -117,7 +117,7 @@ fn static_permissions(command: &Command) -> Vec<&'static str> {
             command: CampaignCommand::Messages(_),
         } => vec!["yc.campaign.record.read", "yc.whatsapp.message.read"],
         Command::Campaign {
-            command: CampaignCommand::Analytics(_),
+            command: CampaignCommand::Analytics(_) | CampaignCommand::AnalyticsSummary(_),
         } => vec!["yc.campaign.record.read", "yc.whatsapp.analytics.read"],
         Command::Campaign {
             command: CampaignCommand::Export(_),
@@ -338,6 +338,24 @@ mod tests {
         assert_eq!(
             plan.login_command,
             "ycloud --dashboard-url https://www-test-red.ycloud.com --config '/tmp/ycloud profile.toml' login --profile custom --permission yc.contact.record.read"
+        );
+    }
+
+    #[test]
+    fn campaign_analytics_summary_requests_campaign_analytics_permissions() {
+        let cli = Cli::try_parse_from([
+            "ycloud",
+            "campaign",
+            "analytics-summary",
+            "--campaign-id",
+            "campaign-1",
+        ])
+        .unwrap();
+        let plan = plan(&cli, &[], &permission_error("yc.whatsapp.analytics.read")).unwrap();
+
+        assert_eq!(
+            plan.requested_permissions,
+            ["yc.campaign.record.read", "yc.whatsapp.analytics.read"]
         );
     }
 

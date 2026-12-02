@@ -1,4 +1,9 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use chrono::{Days, TimeZone, Utc};
@@ -8,8 +13,8 @@ use serde_json::json;
 
 use crate::{
     cli::{
-        CampaignAnalyticsArgs, CampaignExportArgs, CampaignListArgs, CampaignMessageFilterArgs,
-        CampaignMessagesArgs,
+        CampaignAnalyticsArgs, CampaignAnalyticsSummaryArgs, CampaignExportArgs, CampaignListArgs,
+        CampaignMessageFilterArgs, CampaignMessagesArgs, CampaignSummaryFormat,
     },
     config::Config,
     export,
@@ -93,6 +98,262 @@ pub async fn analytics(
     Ok(())
 }
 
+pub async fn analytics_summary(
+    client: &DashboardClient,
+    config_path: &Path,
+    args: CampaignAnalyticsSummaryArgs,
+) -> Result<()> {
+    let request = CampaignAnalyticsSummaryRequest::try_from(&args)?;
+    if let Some(output) = &args.output {
+        ensure_output_absent(output)?;
+    }
+    let config = Config::load(config_path)?;
+    let export = fetch_analytics_summary(client, &config.auth.access_token, request).await?;
+    let rendered = match args.format {
+        CampaignSummaryFormat::Json => {
+            let mut text = serde_json::to_string_pretty(&export)?;
+            text.push('\n');
+            text
+        }
+        CampaignSummaryFormat::Csv => render_summary_csv(&export.records),
+    };
+    match &args.output {
+        Some(output) => write_new_file(output, rendered.as_bytes())?,
+        None => {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(rendered.as_bytes())?;
+            stdout.flush()?;
+        }
+    }
+    let failed = export
+        .records
+        .iter()
+        .filter(|record| record.lifetime_summary.is_failed())
+        .count();
+    if failed > 0 {
+        let summary = &export.summary;
+        eprintln!(
+            "Campaign analytics summary: matched={}, succeeded={}, unavailable={}, failed={}",
+            summary.matched, summary.succeeded, summary.unavailable, summary.failed
+        );
+        anyhow::bail!(
+            "{failed} Campaign lifetime summaries failed; see outcome and reasonCode in the output"
+        );
+    }
+    Ok(())
+}
+
+async fn fetch_analytics_summary(
+    client: &DashboardClient,
+    access_token: &str,
+    mut request: CampaignAnalyticsSummaryRequest,
+) -> Result<CampaignAnalyticsSummaryExport> {
+    let batch = request.campaign_id.is_none();
+    let mut export = CampaignAnalyticsSummaryExport::default();
+    let mut seen_cursors = HashSet::new();
+    let mut page = 0usize;
+    loop {
+        page += 1;
+        let data = match client
+            .campaign_analytics_summary(access_token, &request)
+            .await
+            .and_then(|response| response.require_data("Campaign analytics summary"))
+        {
+            Ok(data) => data,
+            Err(error) => return Err(report_page_failure(page, error)),
+        };
+        export.summary.add(&data.summary);
+        export.records.extend(data.records);
+        if !batch || !data.has_more {
+            return Ok(export);
+        }
+        let cursor = match data.next_cursor.filter(|value| !value.is_empty()) {
+            Some(cursor) if seen_cursors.insert(cursor.clone()) => cursor,
+            Some(_) => {
+                return Err(report_page_failure(
+                    page,
+                    anyhow::anyhow!("Campaign analytics summary returned a repeated nextCursor"),
+                ))
+            }
+            None => {
+                return Err(report_page_failure(
+                    page,
+                    anyhow::anyhow!(
+                        "Campaign analytics summary returned hasMore without nextCursor"
+                    ),
+                ))
+            }
+        };
+        request.cursor = Some(cursor);
+    }
+}
+
+fn report_page_failure(page: usize, error: anyhow::Error) -> anyhow::Error {
+    eprintln!("Campaign analytics summary request for page {page} failed; no output was written.");
+    error
+}
+
+fn ensure_output_absent(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok() {
+        anyhow::bail!(
+            "output file already exists: {}; choose a new path",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn write_new_file(path: &Path, contents: &[u8]) -> Result<()> {
+    ensure_output_absent(path)?;
+    let temporary = temporary_output_path(path)?;
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .with_context(|| {
+                format!("failed to create temporary output {}", temporary.display())
+            })?;
+        file.write_all(contents)
+            .with_context(|| format!("failed to write temporary output {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temporary output {}", temporary.display()))?;
+        drop(file);
+        publish_without_overwrite(&temporary, path)
+    })();
+    let _ = fs::remove_file(&temporary);
+    result
+}
+
+fn publish_without_overwrite(temporary: &Path, path: &Path) -> Result<()> {
+    // A hard link fails atomically when the target exists; rename is only a fallback for
+    // filesystems without hard links and is guarded by a fresh existence check.
+    match fs::hard_link(temporary, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => anyhow::bail!(
+            "output file already exists: {}; choose a new path",
+            path.display()
+        ),
+        Err(_) => {
+            ensure_output_absent(path)?;
+            fs::rename(temporary, path)
+                .with_context(|| format!("failed to write output {}", path.display()))
+        }
+    }
+}
+
+fn temporary_output_path(path: &Path) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .with_context(|| format!("output path must name a file: {}", path.display()))?;
+    Ok(path.with_file_name(format!(".{file_name}.{:032x}.tmp", rand::random::<u128>())))
+}
+
+const SUMMARY_CSV_COLUMNS: [&str; 17] = [
+    "campaign_id",
+    "name",
+    "status",
+    "create_time",
+    "send_time",
+    "end_time",
+    "waba_id",
+    "business_phone",
+    "template_name",
+    "template_language",
+    "outcome",
+    "reason_code",
+    "cost_amount",
+    "cost_currency",
+    "goal_status",
+    "goal_label",
+    "goal_complete_count",
+];
+
+pub fn render_summary_csv(records: &[CampaignSummaryRecord]) -> String {
+    let mut metric_keys: Vec<&str> = Vec::new();
+    let mut seen = HashSet::new();
+    for record in records {
+        if let Some(goal) = &record.lifetime_summary.goal {
+            for metric in &goal.metrics {
+                if seen.insert(metric.key.as_str()) {
+                    metric_keys.push(metric.key.as_str());
+                }
+            }
+        }
+    }
+
+    let mut output = String::new();
+    let header = SUMMARY_CSV_COLUMNS
+        .iter()
+        .map(|column| column.to_string())
+        .chain(metric_keys.iter().map(|key| format!("metric:{key}")))
+        .collect::<Vec<_>>();
+    push_csv_row(&mut output, &header);
+
+    for record in records {
+        let campaign = &record.campaign;
+        let summary = &record.lifetime_summary;
+        let cost = summary.cost.as_ref();
+        let goal = summary.goal.as_ref();
+        let mut row = vec![
+            campaign.campaign_id.clone(),
+            text(&campaign.name),
+            number(campaign.status),
+            number(campaign.create_time),
+            number(campaign.send_time),
+            number(campaign.end_time),
+            text(&campaign.waba_id),
+            text(&campaign.business_phone),
+            text(&campaign.template_name),
+            text(&campaign.template_language),
+            summary.outcome.clone(),
+            text(&summary.reason_code),
+            cost.map(|value| value.amount.clone()).unwrap_or_default(),
+            cost.map(|value| value.currency.clone()).unwrap_or_default(),
+            goal.map(|value| value.status.clone()).unwrap_or_default(),
+            goal.map(|value| text(&value.label)).unwrap_or_default(),
+            number(goal.and_then(|value| value.complete_count)),
+        ];
+        for key in &metric_keys {
+            row.push(
+                goal.and_then(|value| value.metrics.iter().find(|metric| metric.key == *key))
+                    .map(|metric| metric.value.clone())
+                    .unwrap_or_default(),
+            );
+        }
+        push_csv_row(&mut output, &row);
+    }
+    output
+}
+
+fn text(value: &Option<String>) -> String {
+    value.clone().unwrap_or_default()
+}
+
+fn number<T: ToString>(value: Option<T>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+fn push_csv_row(output: &mut String, fields: &[String]) {
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str(&csv_field(field));
+    }
+    output.push_str("\r\n");
+}
+
+/// Escapes one field according to RFC 4180.
+fn csv_field(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains([',', '"', '\r', '\n']) {
+        std::borrow::Cow::Owned(format!("\"{}\"", value.replace('"', "\"\"")))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
 pub async fn export_messages(
     client: &DashboardClient,
     config_path: &Path,
@@ -110,6 +371,12 @@ pub async fn export_messages(
         .await?
         .require_data("Campaign message export")?;
     export::finish_created_task(client, &config, task, args.wait).await
+}
+
+fn validate_timezone(timezone: &str) -> Result<Tz> {
+    timezone
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid IANA timezone: {timezone}"))
 }
 
 fn validate_filter(filter: &CampaignMessageFilterArgs) -> Result<()> {
@@ -144,9 +411,7 @@ fn validate_window(start_time: i64, end_time: i64, timezone: &str) -> Result<()>
     if start_time < 0 || end_time <= start_time {
         anyhow::bail!("Campaign time range must satisfy 0 <= start-time < end-time");
     }
-    let zone: Tz = timezone
-        .parse()
-        .with_context(|| format!("invalid IANA timezone: {timezone}"))?;
+    let zone = validate_timezone(timezone)?;
     let start = Utc
         .timestamp_millis_opt(start_time)
         .single()
@@ -269,6 +534,48 @@ impl From<CampaignAnalyticsArgs> for CampaignAnalyticsRequest {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignAnalyticsSummaryRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub campaign_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<i64>,
+    pub timezone: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl TryFrom<&CampaignAnalyticsSummaryArgs> for CampaignAnalyticsSummaryRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &CampaignAnalyticsSummaryArgs) -> Result<Self> {
+        match (&value.campaign_id, value.start_time, value.end_time) {
+            (Some(campaign_id), None, None) => {
+                if campaign_id.trim().is_empty() || campaign_id.len() > 64 {
+                    anyhow::bail!("Campaign IDs must contain 1 to 64 non-whitespace characters");
+                }
+                validate_timezone(&value.timezone)?;
+            }
+            (None, Some(start_time), Some(end_time)) => {
+                validate_window(start_time, end_time, &value.timezone)?;
+            }
+            _ => anyhow::bail!(
+                "Provide either --campaign-id or both --start-time and --end-time, not both"
+            ),
+        }
+        Ok(Self {
+            campaign_id: value.campaign_id.clone(),
+            start_time: value.start_time,
+            end_time: value.end_time,
+            timezone: value.timezone.clone(),
+            cursor: None,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CampaignMessageExportRequest {
@@ -370,6 +677,147 @@ pub struct CampaignLifetimeMetric {
     pub campaign_id: String,
     pub clicked: u64,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime_summary: Option<CampaignLifetimeSummary>,
+}
+
+/// One page of `/api/cli/v1/campaigns/analytics-summary`; paging fields live inside `data`.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignAnalyticsSummary {
+    pub summary: CampaignAnalyticsSummaryCounts,
+    #[serde(default)]
+    pub records: Vec<CampaignSummaryRecord>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// All pages merged for output; cursors are intentionally omitted.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignAnalyticsSummaryExport {
+    pub summary: CampaignAnalyticsSummaryCounts,
+    pub records: Vec<CampaignSummaryRecord>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignAnalyticsSummaryCounts {
+    pub matched: u64,
+    pub succeeded: u64,
+    pub unavailable: u64,
+    pub failed: u64,
+}
+
+impl CampaignAnalyticsSummaryCounts {
+    fn add(&mut self, other: &Self) {
+        self.matched = self.matched.saturating_add(other.matched);
+        self.succeeded = self.succeeded.saturating_add(other.succeeded);
+        self.unavailable = self.unavailable.saturating_add(other.unavailable);
+        self.failed = self.failed.saturating_add(other.failed);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignSummaryRecord {
+    pub campaign: CampaignSummaryCampaign,
+    pub lifetime_summary: CampaignLifetimeSummary,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignSummaryCampaign {
+    pub campaign_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub status: Option<i32>,
+    #[serde(default)]
+    pub create_time: Option<i64>,
+    #[serde(default)]
+    pub send_time: Option<i64>,
+    #[serde(default)]
+    pub end_time: Option<i64>,
+    #[serde(default)]
+    pub waba_id: Option<String>,
+    #[serde(default)]
+    pub business_phone: Option<String>,
+    #[serde(default)]
+    pub template_name: Option<String>,
+    #[serde(default)]
+    pub template_language: Option<String>,
+}
+
+/// Campaign lifetime Cost, Goal and Metrics, shared by `analytics` and `analytics-summary`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignLifetimeSummary {
+    /// `OK`, `UNAVAILABLE` or `FAILED`.
+    pub outcome: String,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub cost: Option<CampaignCost>,
+    #[serde(default)]
+    pub goal: Option<CampaignGoalSummary>,
+}
+
+impl CampaignLifetimeSummary {
+    pub fn is_failed(&self) -> bool {
+        self.outcome == "FAILED"
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignCost {
+    pub amount: String,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignGoalSummary {
+    pub status: String,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub definition: Option<CampaignGoalDefinition>,
+    #[serde(default)]
+    pub complete_count: Option<u64>,
+    #[serde(default)]
+    pub metrics: Vec<CampaignGoalMetric>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignGoalDefinition {
+    #[serde(rename = "type")]
+    pub goal_type: String,
+    #[serde(default)]
+    pub event_name: Option<String>,
+    #[serde(default)]
+    pub attribute_key: Option<String>,
+    #[serde(default)]
+    pub operator: Option<String>,
+    #[serde(default)]
+    pub expected_value: Option<String>,
+    #[serde(default)]
+    pub attribution_window_minutes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampaignGoalMetric {
+    pub key: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub value: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -428,6 +876,54 @@ mod tests {
             "America/New_York",
         )
         .is_err());
+    }
+
+    #[test]
+    fn escapes_csv_fields_per_rfc_4180() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("line\nbreak"), "\"line\nbreak\"");
+        assert_eq!(csv_field("carriage\rreturn"), "\"carriage\rreturn\"");
+        assert_eq!(csv_field(""), "");
+    }
+
+    #[test]
+    fn summary_request_validates_mode_and_window() {
+        let args = |campaign_id: Option<&str>, start: Option<i64>, end: Option<i64>, tz: &str| {
+            CampaignAnalyticsSummaryArgs {
+                campaign_id: campaign_id.map(str::to_string),
+                start_time: start,
+                end_time: end,
+                timezone: tz.into(),
+                format: CampaignSummaryFormat::Json,
+                output: None,
+            }
+        };
+        let single =
+            CampaignAnalyticsSummaryRequest::try_from(&args(Some("campaign-1"), None, None, "UTC"))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(single).unwrap(),
+            json!({"campaignId": "campaign-1", "timezone": "UTC"})
+        );
+        let batch = CampaignAnalyticsSummaryRequest::try_from(&args(None, Some(1), Some(2), "UTC"))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(batch).unwrap(),
+            json!({"startTime": 1, "endTime": 2, "timezone": "UTC"})
+        );
+        let ninety_one_days = 91 * 24 * 60 * 60 * 1000;
+        for invalid in [
+            args(Some(" "), None, None, "UTC"),
+            args(Some("campaign-1"), None, None, "Mars/Base"),
+            args(Some("campaign-1"), Some(1), Some(2), "UTC"),
+            args(None, Some(1), None, "UTC"),
+            args(None, Some(2), Some(1), "UTC"),
+            args(None, Some(0), Some(ninety_one_days), "UTC"),
+        ] {
+            assert!(CampaignAnalyticsSummaryRequest::try_from(&invalid).is_err());
+        }
     }
 
     #[test]
