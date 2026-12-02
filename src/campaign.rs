@@ -195,10 +195,7 @@ fn report_page_failure(page: usize, error: anyhow::Error) -> anyhow::Error {
 
 fn ensure_output_absent(path: &Path) -> Result<()> {
     if fs::symlink_metadata(path).is_ok() {
-        anyhow::bail!(
-            "output file already exists: {}; choose a new path",
-            path.display()
-        );
+        return Err(output_exists(path));
     }
     Ok(())
 }
@@ -207,39 +204,50 @@ fn write_new_file(path: &Path, contents: &[u8]) -> Result<()> {
     ensure_output_absent(path)?;
     let temporary = temporary_output_path(path)?;
     let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .with_context(|| {
-                format!("failed to create temporary output {}", temporary.display())
-            })?;
-        file.write_all(contents)
+        write_exclusive(&temporary, contents)
             .with_context(|| format!("failed to write temporary output {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync temporary output {}", temporary.display()))?;
-        drop(file);
-        publish_without_overwrite(&temporary, path)
+        publish_without_overwrite(&temporary, path, contents)
     })();
     let _ = fs::remove_file(&temporary);
     result
 }
 
-fn publish_without_overwrite(temporary: &Path, path: &Path) -> Result<()> {
-    // A hard link fails atomically when the target exists; rename is only a fallback for
-    // filesystems without hard links and is guarded by a fresh existence check.
+fn publish_without_overwrite(temporary: &Path, path: &Path, contents: &[u8]) -> Result<()> {
+    // A hard link publishes the complete file and fails atomically when the target exists.
     match fs::hard_link(temporary, path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => anyhow::bail!(
-            "output file already exists: {}; choose a new path",
-            path.display()
-        ),
-        Err(_) => {
-            ensure_output_absent(path)?;
-            fs::rename(temporary, path)
-                .with_context(|| format!("failed to write output {}", path.display()))
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(output_exists(path)),
+        // Filesystems without hard links: create the target itself with O_CREAT|O_EXCL so an
+        // existing or concurrently created file is never replaced.
+        Err(_) => match write_exclusive(path, contents) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(output_exists(path)),
+            Err(error) => Err(anyhow::Error::new(error)
+                .context(format!("failed to write output {}", path.display()))),
+        },
     }
+}
+
+/// Creates `path` only if it does not exist and writes `contents`; removes the partially written
+/// file it created when writing fails.
+fn write_exclusive(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+fn output_exists(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "output file already exists: {}; choose a new path",
+        path.display()
+    )
 }
 
 fn temporary_output_path(path: &Path) -> Result<PathBuf> {
@@ -854,6 +862,37 @@ pub struct CampaignAnalyticsAvailability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_fallback_creates_target_exclusively_and_never_replaces_it() {
+        let directory = tempfile::tempdir().unwrap();
+        // A missing temporary makes the hard link fail with something other than
+        // AlreadyExists, which exercises the fallback for filesystems without hard links.
+        let missing_temporary = directory.path().join(".missing.tmp");
+        let target = directory.path().join("summary.csv");
+
+        publish_without_overwrite(&missing_temporary, &target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+
+        let error = publish_without_overwrite(&missing_temporary, &target, b"second").unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error:#}");
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+    }
+
+    #[test]
+    fn write_new_file_refuses_existing_target_and_cleans_temporaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("summary.json");
+        write_new_file(&target, b"{}").unwrap();
+        assert!(write_new_file(&target, b"[]").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"{}");
+        let leftovers: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
 
     #[test]
     fn validates_natural_days_across_dst() {
