@@ -1,7 +1,7 @@
 use std::{io::IsTerminal, path::PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 use crate::http::InvocationMode;
 
@@ -218,6 +218,10 @@ pub enum CampaignCommand {
     Messages(CampaignMessagesArgs),
     #[command(about = "Aggregate analytics across Campaigns")]
     Analytics(CampaignAnalyticsArgs),
+    #[command(
+        about = "Export lifetime Cost, Goal and Metrics for one Campaign or Campaigns created in a time range"
+    )]
+    AnalyticsSummary(CampaignAnalyticsSummaryArgs),
     #[command(about = "Export up to one million Campaign message metadata rows")]
     Export(CampaignExportArgs),
 }
@@ -329,6 +333,52 @@ pub struct CampaignAnalyticsArgs {
         default_value = "campaign"
     )]
     pub dimensions: Vec<CampaignAnalyticsDimension>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CampaignSummaryFormat {
+    Json,
+    Csv,
+}
+
+#[derive(Debug, Args, Clone)]
+#[command(group(
+    ArgGroup::new("summary_mode")
+        .required(true)
+        .args(["campaign_id", "start_time"])
+))]
+pub struct CampaignAnalyticsSummaryArgs {
+    #[arg(
+        long,
+        conflicts_with_all = ["start_time", "end_time"],
+        help = "Export one Campaign; mutually exclusive with --start-time/--end-time"
+    )]
+    pub campaign_id: Option<String>,
+    #[arg(
+        long,
+        requires = "end_time",
+        help = "Inclusive Campaign creation time in Unix epoch milliseconds"
+    )]
+    pub start_time: Option<i64>,
+    #[arg(
+        long,
+        requires = "start_time",
+        help = "Exclusive Campaign creation time in Unix epoch milliseconds"
+    )]
+    pub end_time: Option<i64>,
+    #[arg(
+        long,
+        default_value = "UTC",
+        help = "IANA timezone for the natural 90-day limit and Goal date labels"
+    )]
+    pub timezone: String,
+    #[arg(long, value_enum, default_value_t = CampaignSummaryFormat::Json)]
+    pub format: CampaignSummaryFormat,
+    #[arg(
+        long,
+        help = "Write to this new file instead of stdout; an existing file is never overwritten"
+    )]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -1193,6 +1243,86 @@ mod tests {
                 ExportArtifactType::Manifest
             ]
         );
+    }
+
+    #[test]
+    fn parses_campaign_analytics_summary_modes() {
+        let cli = Cli::try_parse_from([
+            "ycloud",
+            "campaign",
+            "analytics-summary",
+            "--campaign-id",
+            "campaign-1",
+        ])
+        .unwrap();
+        let Command::Campaign {
+            command: CampaignCommand::AnalyticsSummary(args),
+        } = cli.command
+        else {
+            panic!("expected Campaign analytics-summary command");
+        };
+        assert_eq!(args.campaign_id.as_deref(), Some("campaign-1"));
+        assert_eq!(args.start_time, None);
+        assert_eq!(args.end_time, None);
+        assert_eq!(args.timezone, "UTC");
+        assert_eq!(args.format, CampaignSummaryFormat::Json);
+        assert!(args.output.is_none());
+
+        let cli = Cli::try_parse_from([
+            "ycloud",
+            "campaign",
+            "analytics-summary",
+            "--start-time",
+            "1",
+            "--end-time",
+            "2",
+            "--timezone",
+            "Asia/Shanghai",
+            "--format",
+            "csv",
+            "--output",
+            "summary.csv",
+        ])
+        .unwrap();
+        let Command::Campaign {
+            command: CampaignCommand::AnalyticsSummary(args),
+        } = cli.command
+        else {
+            panic!("expected Campaign analytics-summary command");
+        };
+        assert_eq!(args.campaign_id, None);
+        assert_eq!(args.start_time, Some(1));
+        assert_eq!(args.end_time, Some(2));
+        assert_eq!(args.timezone, "Asia/Shanghai");
+        assert_eq!(args.format, CampaignSummaryFormat::Csv);
+        assert_eq!(args.output, Some(PathBuf::from("summary.csv")));
+    }
+
+    #[test]
+    fn campaign_analytics_summary_requires_exactly_one_mode() {
+        for arguments in [
+            vec![],
+            vec!["--campaign-id", "campaign-1", "--start-time", "1"],
+            vec!["--campaign-id", "campaign-1", "--end-time", "2"],
+            vec![
+                "--campaign-id",
+                "campaign-1",
+                "--start-time",
+                "1",
+                "--end-time",
+                "2",
+            ],
+            vec!["--start-time", "1"],
+            vec!["--end-time", "2"],
+            vec!["--campaign-id", "campaign-1", "--format", "xml"],
+        ] {
+            let mut command = vec!["ycloud", "campaign", "analytics-summary"];
+            command.extend(arguments.iter().copied());
+            assert!(
+                Cli::try_parse_from(&command).is_err(),
+                "expected parse failure for {arguments:?}"
+            );
+        }
     }
 
     #[test]
