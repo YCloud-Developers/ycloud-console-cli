@@ -1378,6 +1378,48 @@ pub struct AnalyticsCallingLogsRequest<'a> {
     pub phone_number_ids: Vec<&'a str>,
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct AnalyticsOverview {
+    pub range: AnalyticsRequest,
+    pub summary: OverviewSection<AnalyticsSummary>,
+    pub trend: OverviewSection<AnalyticsTrend>,
+    pub templates: OverviewSection<AnalyticsTemplatePage>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+pub enum OverviewSection<T> {
+    Ok { data: T },
+    Error { error: OverviewSectionError },
+}
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OverviewSectionError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub request_id: Option<String>,
+    pub trace_id: Option<String>,
+}
+impl<T> OverviewSection<T> {
+    pub fn into_result(self) -> Result<T> {
+        match self {
+            Self::Ok { data } => Ok(data),
+            Self::Error { error } => Err(DashboardApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: error.code,
+                message: error.message,
+                retryable: error.retryable,
+                details: None,
+                request_id: error.request_id,
+                trace_id: error.trace_id,
+                retry_after: None,
+            }
+            .into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,47 +1469,5 @@ mod tests {
         assert_eq!(envelope.pagination.as_ref().unwrap().total, Some(42));
         assert_eq!(envelope.warnings[0].code, "partial");
         assert_eq!(envelope.warnings[0].message, "Partial data");
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct AnalyticsOverview {
-    pub range: AnalyticsRequest,
-    pub summary: OverviewSection<AnalyticsSummary>,
-    pub trend: OverviewSection<AnalyticsTrend>,
-    pub templates: OverviewSection<AnalyticsTemplatePage>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
-pub enum OverviewSection<T> {
-    Ok { data: T },
-    Error { error: OverviewSectionError },
-}
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct OverviewSectionError {
-    pub code: String,
-    pub message: String,
-    pub retryable: bool,
-    pub request_id: Option<String>,
-    pub trace_id: Option<String>,
-}
-impl<T> OverviewSection<T> {
-    pub fn into_result(self) -> Result<T> {
-        match self {
-            Self::Ok { data } => Ok(data),
-            Self::Error { error } => Err(DashboardApiError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: error.code,
-                message: error.message,
-                retryable: error.retryable,
-                details: None,
-                request_id: error.request_id,
-                trace_id: error.trace_id,
-                retry_after: None,
-            }
-            .into()),
-        }
     }
 }

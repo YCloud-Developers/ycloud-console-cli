@@ -139,6 +139,7 @@ ycloud contacts metadata
 ycloud contacts stats --start-time 2026-06-28T00:00:00+08:00 --end-time 2026-07-28T00:00:00+08:00 --group-by source
 ycloud inbox conversations search --inbox-id inbox-1 --status all --limit 100
 ycloud inbox conversations export --inbox-id inbox-1 --status all --output-dir ./export
+ycloud inbox conversations export --channel WHATSAPP,MESSENGER,INSTAGRAM --status all --format csv --output-dir ./export
 ycloud contacts export --condition vip --format csv --output-dir ./export
 ycloud campaign list --waba-id WABA_ID --page-size 20
 ycloud campaign messages --campaign-id CAMPAIGN_1,CAMPAIGN_2 --start-time 1782921600000 --end-time 1783526400000 --timezone Asia/Shanghai
@@ -168,6 +169,25 @@ accepted. Filter conversations by human agent name or email with `--assignee-nam
 `--assignee-email` (matching both `姓+名` and `名 姓` Chinese name orders). On
 `ycloud inbox conversations export`, add `--message-sender-name` or `--message-sender-email` to
 filter exported message JSONL rows to messages sent by matching human agents.
+
+`ycloud inbox conversations export` exports WhatsApp conversations only unless `--channel` is set.
+Pass one or more of `WHATSAPP`, `MESSENGER` and `INSTAGRAM`, comma-separated or by repeating the
+option. Channel values must be uppercase; `--status` and `--format` values stay lowercase.
+`--inbox-id` selects WhatsApp numbers, so it cannot be combined with `MESSENGER` or `INSTAGRAM`.
+Conversation search has no channel option and returns WhatsApp conversations only.
+
+Setting `--channel`, even to `WHATSAPP` alone, adds a channel column at the end of the conversations
+file. Scripts that depend on the number of columns need to allow for it. In the messages file,
+messages sent by Meta Business Agent (MBA) and by AI agents both have `actor.type` `ai`; use the
+optional `actor.source` field to tell them apart:
+
+| `actor.source` | `actor.type` | Sent by |
+|---|---|---|
+| `meta_business_agent` | `ai` | Meta Business Agent |
+| `messenger_page_inbox` | `bot` | The Facebook Page inbox |
+| `messenger_open_api` | `bot` | The Messenger Open API |
+
+Messages from any other sender, including AI agents, have no `actor.source`.
 
 Export creation waits by default, then downloads the independent ready artifacts. Use
 `--no-wait` to return the task ID immediately. `--archive` requests an additional ZIP when the

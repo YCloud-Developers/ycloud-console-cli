@@ -469,6 +469,8 @@ pub enum InboxCommand {
 }
 
 #[derive(Debug, Subcommand, Clone)]
+// Parsed once per process, so the variant size difference does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum InboxConversationsCommand {
     #[command(about = "Search permission-scoped Inbox conversations")]
     Search(ConversationSearchArgs),
@@ -597,6 +599,27 @@ impl std::fmt::Display for ConversationStatus {
     }
 }
 
+/// Channel values match the API and the exported files, so they are uppercase only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ExportChannel {
+    #[value(name = "WHATSAPP")]
+    Whatsapp,
+    #[value(name = "MESSENGER")]
+    Messenger,
+    #[value(name = "INSTAGRAM")]
+    Instagram,
+}
+
+impl ExportChannel {
+    pub fn as_api_value(self) -> &'static str {
+        match self {
+            Self::Whatsapp => "WHATSAPP",
+            Self::Messenger => "MESSENGER",
+            Self::Instagram => "INSTAGRAM",
+        }
+    }
+}
+
 #[derive(Debug, Args, Clone)]
 pub struct ConversationSearchArgs {
     #[command(flatten)]
@@ -613,6 +636,13 @@ pub struct ConversationSearchArgs {
 pub struct ConversationExportArgs {
     #[command(flatten)]
     pub filter: ConversationFilterArgs,
+    #[arg(
+        long = "channel",
+        value_enum,
+        value_delimiter = ',',
+        help = "Channels to export, uppercase and repeatable, e.g. --channel WHATSAPP,MESSENGER,INSTAGRAM; omit to export WhatsApp only. --inbox-id can only be combined with WHATSAPP"
+    )]
+    pub channels: Vec<ExportChannel>,
     #[arg(long, value_delimiter = ',')]
     pub columns: Vec<String>,
     #[arg(
