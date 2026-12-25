@@ -96,7 +96,8 @@ fn validate_channels(args: &ConversationExportArgs) -> Result<()> {
     Ok(())
 }
 
-/// Servers without channel selection reject the unknown field as `validation_failed`.
+/// Servers without channel selection reject the unknown field as `validation_failed`, the same
+/// code used for other invalid parameters, so the hint covers both.
 /// Context keeps the typed `DashboardApiError` available to `downcast_ref`.
 fn with_channel_hint(error: anyhow::Error, channels: &[ExportChannel]) -> anyhow::Error {
     let rejected = error
@@ -106,7 +107,7 @@ fn with_channel_hint(error: anyhow::Error, channels: &[ExportChannel]) -> anyhow
         return error;
     }
     error.context(
-        "conversation export with --channel was rejected; the server may not support channel selection yet",
+        "the server rejected the export parameters; check the other options first (columns, format, file name, timezone, export size). If they are valid, the server may not support --channel yet; omit --channel to export WhatsApp only",
     )
 }
 

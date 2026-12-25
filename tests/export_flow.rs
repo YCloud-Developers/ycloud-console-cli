@@ -19,7 +19,10 @@ use ycloud_console_cli::{
 };
 
 const CONVERSATION_EXPORT_PATH: &str = "/api/cli/v1/inbox/conversation-exports";
-const CHANNEL_HINT: &str = "the server may not support channel selection yet";
+const CHECK_OPTIONS_HINT: &str =
+    "check the other options first (columns, format, file name, timezone, export size)";
+const CHANNEL_HINT: &str =
+    "the server may not support --channel yet; omit --channel to export WhatsApp only";
 
 fn task(status: &str) -> serde_json::Value {
     serde_json::json!({
@@ -278,10 +281,10 @@ async fn rejecting_server() -> MockServer {
         .and(path(CONVERSATION_EXPORT_PATH))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
             "code": 400,
-            "msg": "validation_failed",
+            "msg": "CLI request could not be completed",
             "error": {
                 "code": "validation_failed",
-                "message": "Request validation failed",
+                "message": "CLI request could not be completed",
                 "retryable": false
             },
             "requestId": "req-old",
@@ -393,9 +396,16 @@ async fn older_server_rejection_keeps_the_original_error_and_adds_a_hint() {
     let output = run_export(&server, &["--channel", "MESSENGER"]).await;
     let message = stderr(&output);
     assert!(!output.status.success());
-    for expected in [CHANNEL_HINT, "HTTP 400", "validation_failed", "req-old"] {
+    for expected in [
+        CHECK_OPTIONS_HINT,
+        CHANNEL_HINT,
+        "HTTP 400",
+        "validation_failed: CLI request could not be completed",
+        "req-old",
+    ] {
         assert!(message.contains(expected), "{message}");
     }
+    assert!(message.find(CHECK_OPTIONS_HINT) < message.find(CHANNEL_HINT));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
     let server = rejecting_server().await;
@@ -403,6 +413,7 @@ async fn older_server_rejection_keeps_the_original_error_and_adds_a_hint() {
     let message = stderr(&output);
     assert!(!output.status.success());
     assert!(message.contains("validation_failed"), "{message}");
+    assert!(!message.contains(CHECK_OPTIONS_HINT), "{message}");
     assert!(!message.contains(CHANNEL_HINT), "{message}");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

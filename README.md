@@ -176,6 +176,19 @@ option. Channel values must be uppercase; `--status` and `--format` values stay 
 `--inbox-id` selects WhatsApp numbers, so it cannot be combined with `MESSENGER` or `INSTAGRAM`.
 Conversation search has no channel option and returns WhatsApp conversations only.
 
+Setting `--channel`, even to `WHATSAPP` alone, adds a channel column at the end of the conversations
+file. Scripts that depend on the number of columns need to allow for it. In the messages file,
+messages sent by Meta Business Agent (MBA) and by AI agents both have `actor.type` `ai`; use the
+optional `actor.source` field to tell them apart:
+
+| `actor.source` | `actor.type` | Sent by |
+|---|---|---|
+| `meta_business_agent` | `ai` | Meta Business Agent |
+| `messenger_page_inbox` | `bot` | The Facebook Page inbox |
+| `messenger_open_api` | `bot` | The Messenger Open API |
+
+Messages from any other sender, including AI agents, have no `actor.source`.
+
 Export creation waits by default, then downloads the independent ready artifacts. Use
 `--no-wait` to return the task ID immediately. `--archive` requests an additional ZIP when the
 server-side feature is enabled; ZIP never replaces the conversation, contact, or manifest files.
