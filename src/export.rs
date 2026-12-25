@@ -11,11 +11,11 @@ use serde_json::{json, Map, Value};
 use crate::{
     cli::{
         AnalyticsTemplatesExportArgs, ContactExportArgs, ConversationExportArgs,
-        ConversationFilterArgs, ConversationSearchArgs, ExportArtifactType, ExportDownloadArgs,
-        ExportRetryArgs, ExportTaskArgs, ExportWaitArgs,
+        ConversationFilterArgs, ConversationSearchArgs, ExportArtifactType, ExportChannel,
+        ExportDownloadArgs, ExportRetryArgs, ExportTaskArgs, ExportWaitArgs,
     },
     config::Config,
-    http::{AnalyticsTemplateExportRequest, DashboardClient, ExportTask},
+    http::{AnalyticsTemplateExportRequest, DashboardApiError, DashboardClient, ExportTask},
 };
 
 pub async fn export_template_statistics(
@@ -68,6 +68,7 @@ pub async fn export_conversations(
     config_path: &Path,
     args: ConversationExportArgs,
 ) -> Result<()> {
+    validate_channels(&args)?;
     let config = Config::load(config_path)?;
     let idempotency_key = args
         .idempotency_key
@@ -76,9 +77,37 @@ pub async fn export_conversations(
     let request = conversation_export_request(&args);
     let task = client
         .create_conversation_export(&config.auth.access_token, &idempotency_key, &request)
-        .await?
+        .await
+        .map_err(|error| with_channel_hint(error, &args.channels))?
         .require_data("conversation export")?;
     finish_created_task(client, &config, task, args.wait).await
+}
+
+fn validate_channels(args: &ConversationExportArgs) -> Result<()> {
+    let only_whatsapp = args
+        .channels
+        .iter()
+        .all(|channel| *channel == ExportChannel::Whatsapp);
+    if !args.filter.inbox_ids.is_empty() && !only_whatsapp {
+        anyhow::bail!(
+            "--inbox-id selects WhatsApp numbers and cannot be combined with --channel MESSENGER or INSTAGRAM; use --channel WHATSAPP or remove --inbox-id"
+        );
+    }
+    Ok(())
+}
+
+/// Servers without channel selection reject the unknown field as `validation_failed`.
+/// Context keeps the typed `DashboardApiError` available to `downcast_ref`.
+fn with_channel_hint(error: anyhow::Error, channels: &[ExportChannel]) -> anyhow::Error {
+    let rejected = error
+        .downcast_ref::<DashboardApiError>()
+        .is_some_and(|api| api.code() == "validation_failed");
+    if channels.is_empty() || !rejected {
+        return error;
+    }
+    error.context(
+        "conversation export with --channel was rejected; the server may not support channel selection yet",
+    )
 }
 
 fn conversation_export_request(args: &ConversationExportArgs) -> Value {
@@ -101,6 +130,15 @@ fn conversation_export_request(args: &ConversationExportArgs) -> Value {
         "messageSenderEmails",
         &args.message_sender_emails,
     );
+    let mut channels: Vec<&str> = Vec::new();
+    for channel in &args.channels {
+        if !channels.contains(&channel.as_api_value()) {
+            channels.push(channel.as_api_value());
+        }
+    }
+    if !channels.is_empty() {
+        body.insert("channels".to_string(), json!(channels));
+    }
     Value::Object(body)
 }
 
@@ -590,6 +628,7 @@ mod tests {
     fn conversation_export_always_requests_messages() {
         let request = conversation_export_request(&ConversationExportArgs {
             filter: ConversationFilterArgs::default(),
+            channels: Vec::new(),
             columns: Vec::new(),
             message_sender_names: Vec::new(),
             message_sender_emails: Vec::new(),
@@ -622,6 +661,7 @@ mod tests {
                 assignee_emails: vec!["qiuyue.mu@example.com".to_string()],
                 ..ConversationFilterArgs::default()
             },
+            channels: Vec::new(),
             columns: Vec::new(),
             message_sender_names: vec!["牟秋越".to_string()],
             message_sender_emails: vec!["qiuyue.mu@example.com".to_string()],
